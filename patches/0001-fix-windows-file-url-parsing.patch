@@ -1,0 +1,71 @@
+diff --git a/libavformat/file.c b/libavformat/file.c
+index 3ceddc8..c1ec93e 100644
+--- a/libavformat/file.c
++++ b/libavformat/file.c
+@@ -42,6 +42,25 @@
+ #include "os_support.h"
+ #include "url.h"
+ 
++#ifdef _WIN32
++/**
++ * Strip leading slashes before a Windows drive letter in file: URLs.
++ *
++ * RFC 8089: file:///C:/path leaves "///C:/path" after the "file:" prefix
++ * is stripped by av_strstart(). POSIX ignores extra leading slashes, but
++ * Windows open() fails with ENOENT. Strip down to just "C:/path".
++ */
++static inline const char *ff_file_strip_win_slashes(const char *filename)
++{
++    const char *p = filename;
++    while (*p == '/')
++        p++;
++    if (p[0] && (p[1] == ':' || p[1] == '|'))
++        return p;
++    return filename;
++}
++#endif
++
+ /* Some systems may not have S_ISFIFO */
+ #ifndef S_ISFIFO
+ #  ifdef S_IFIFO
+@@ -171,6 +190,9 @@ static int file_check(URLContext *h, int mask)
+     int ret = 0;
+     const char *filename = h->filename;
+     av_strstart(filename, "file:", &filename);
++#ifdef _WIN32
++    filename = ff_file_strip_win_slashes(filename);
++#endif
+ 
+     {
+ #if HAVE_ACCESS && defined(R_OK)
+@@ -252,6 +274,9 @@ static int file_delete(URLContext *h)
+     int ret;
+     const char *filename = h->filename;
+     av_strstart(filename, "file:", &filename);
++#ifdef _WIN32
++    filename = ff_file_strip_win_slashes(filename);
++#endif
+ 
+     ret = rmdir(filename);
+     if (ret < 0 && (errno == ENOTDIR
+@@ -275,6 +300,10 @@ static int file_move(URLContext *h_src, URLContext *h_dst)
+     const char *filename_dst = h_dst->filename;
+     av_strstart(filename_src, "file:", &filename_src);
+     av_strstart(filename_dst, "file:", &filename_dst);
++#ifdef _WIN32
++    filename_src = ff_file_strip_win_slashes(filename_src);
++    filename_dst = ff_file_strip_win_slashes(filename_dst);
++#endif
+ 
+     if (rename(filename_src, filename_dst) < 0)
+         return AVERROR(errno);
+@@ -290,6 +319,9 @@ static int file_open(URLContext *h, const char *filename, int flags)
+     struct stat st;
+ 
+     av_strstart(filename, "file:", &filename);
++#ifdef _WIN32
++    filename = ff_file_strip_win_slashes(filename);
++#endif
+ 
+     if (flags & AVIO_FLAG_WRITE && flags & AVIO_FLAG_READ) {
+         access = O_CREAT | O_RDWR;

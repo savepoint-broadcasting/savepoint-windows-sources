@@ -1,0 +1,150 @@
+diff --git a/libavformat/file.c b/libavformat/file.c
+--- a/libavformat/file.c
++++ b/libavformat/file.c
+@@ -34,6 +34,11 @@
+ #if HAVE_IO_H
+ #include <io.h>
+ #endif
++#ifdef _WIN32
++#include <windows.h>
++#include "libavutil/wchar_filename.h"
++#define FF_WIN_NOBUF_SIZE 65536
++#endif
+ #if HAVE_UNISTD_H
+ #include <unistd.h>
+ #endif
+@@ -116,6 +121,12 @@
+     int pkt_size;
+     int follow;
+     int seekable;
++#ifdef _WIN32
++    HANDLE win_handle;
++    void  *win_aligned_buf;
++    int    win_sector_size;
++    int64_t win_file_pos;
++#endif
+ #if HAVE_DIRENT_H
+     DIR *dir;
+ #endif
+@@ -161,6 +172,34 @@
+ {
+     FileContext *c = h->priv_data;
+     int ret;
++#ifdef _WIN32
++    if (c->win_aligned_buf) {
++        DWORD bytes_read;
++        int64_t aligned_off = (c->win_file_pos / c->win_sector_size) * c->win_sector_size;
++        int skip = (int)(c->win_file_pos - aligned_off);
++        int aligned_size = (int)(((int64_t)skip + size + c->win_sector_size - 1) /
++                            c->win_sector_size * c->win_sector_size);
++        int available, to_copy;
++        LARGE_INTEGER li;
++
++        if (aligned_size > FF_WIN_NOBUF_SIZE)
++            aligned_size = FF_WIN_NOBUF_SIZE & ~(c->win_sector_size - 1);
++
++        li.QuadPart = aligned_off;
++        if (!SetFilePointerEx(c->win_handle, li, NULL, FILE_BEGIN))
++            return AVERROR(EIO);
++        if (!ReadFile(c->win_handle, c->win_aligned_buf, aligned_size,
++                      &bytes_read, NULL) || bytes_read == 0)
++            return AVERROR_EOF;
++        available = (int)bytes_read - skip;
++        if (available <= 0)
++            return AVERROR_EOF;
++        to_copy = FFMIN(size, available);
++        memcpy(buf, (char *)c->win_aligned_buf + skip, to_copy);
++        c->win_file_pos += to_copy;
++        return to_copy;
++    }
++#endif
+     size = FFMIN(size, c->blocksize);
+     ret = read(c->fd, buf, size);
+     if (ret == 0 && c->follow)
+@@ -245,7 +284,16 @@
+ static int file_close(URLContext *h)
+ {
+     FileContext *c = h->priv_data;
+-    int ret = close(c->fd);
++    int ret;
++#ifdef _WIN32
++    if (c->win_aligned_buf) {
++        VirtualFree(c->win_aligned_buf, 0, MEM_RELEASE);
++        c->win_aligned_buf = NULL;
++        CloseHandle(c->win_handle);
++        return 0;
++    }
++#endif
++    ret = close(c->fd);
+     return (ret == -1) ? AVERROR(errno) : 0;
+ }
+
+@@ -255,6 +303,27 @@
+     FileContext *c = h->priv_data;
+     int64_t ret;
+
++#ifdef _WIN32
++    if (c->win_aligned_buf) {
++        if (whence == AVSEEK_SIZE) {
++            LARGE_INTEGER size;
++            if (!GetFileSizeEx(c->win_handle, &size))
++                return AVERROR(EIO);
++            return size.QuadPart > 0 ? size.QuadPart : -1;
++        }
++        if (whence == SEEK_SET)
++            c->win_file_pos = pos;
++        else if (whence == SEEK_CUR)
++            c->win_file_pos += pos;
++        else if (whence == SEEK_END) {
++            LARGE_INTEGER size;
++            if (!GetFileSizeEx(c->win_handle, &size))
++                return AVERROR(EIO);
++            c->win_file_pos = size.QuadPart + pos;
++        }
++        return c->win_file_pos;
++    }
++#endif
+     if (whence == AVSEEK_SIZE) {
+         struct stat st;
+         ret = fstat(c->fd, &st);
+@@ -322,6 +391,40 @@
+ #ifdef _WIN32
+     filename = ff_file_strip_win_slashes(filename);
+ #endif
++#ifdef _WIN32
++    /* D-053I: Bypass Windows Cache Manager for read-only file access.
++     * The Cache Manager serves stale m3u8 content to HLS demuxer readers,
++     * even after the writer has updated the file on disk. Opening with
++     * FILE_FLAG_NO_BUFFERING forces reads directly from disk.
++     * Falls back to normal POSIX open() if this fails. */
++    if (!(flags & AVIO_FLAG_WRITE)) {
++        wchar_t *wfn = NULL;
++        if (utf8towchar(filename, &wfn) >= 0 && wfn) {
++            HANDLE wh = CreateFileW(wfn, GENERIC_READ,
++                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
++            if (wh != INVALID_HANDLE_VALUE) {
++                c->win_aligned_buf = VirtualAlloc(NULL, FF_WIN_NOBUF_SIZE,
++                    MEM_COMMIT, PAGE_READWRITE);
++                if (c->win_aligned_buf) {
++                    DWORD spc, bps, nfc, tnc;
++                    wchar_t root[4] = { wfn[0], L':', L'\\', 0 };
++                    c->win_sector_size = GetDiskFreeSpaceW(root, &spc, &bps, &nfc, &tnc) ? bps : 4096;
++                    c->win_handle = wh;
++                    c->win_file_pos = 0;
++                    c->fd = -1;
++                    h->is_streamed = 0;
++                    if (c->seekable >= 0)
++                        h->is_streamed = !c->seekable;
++                    av_free(wfn);
++                    return 0;
++                }
++                CloseHandle(wh);
++            }
++            av_free(wfn);
++        }
++    }
++#endif
+
+     if (flags & AVIO_FLAG_WRITE && flags & AVIO_FLAG_READ) {
+         access = O_CREAT | O_RDWR;

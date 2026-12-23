@@ -1,0 +1,223 @@
+name: Build Patched FFmpeg
+
+# Manual trigger only — builds are infrequent (only when patches change)
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_commit:
+        description: 'FFmpeg commit hash to build from'
+        required: true
+        default: '368f58109e'
+      release_tag:
+        description: 'Release tag for the build artifacts'
+        required: true
+        default: 'ffmpeg-patched-v2'
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout this repo (for patches)
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential nasm yasm pkg-config \
+            libx264-dev \
+            libopus-dev libmp3lame-dev \
+            libfreetype6-dev libgnutls28-dev
+
+      - name: Clone FFmpeg source
+        run: |
+          git clone https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          cd ffmpeg-src
+          git checkout ${{ github.event.inputs.ffmpeg_commit }}
+
+      - name: Apply patches
+        run: |
+          cd ffmpeg-src
+          for patch in ../vendor/ffmpeg/patches/*.patch; do
+            echo "Applying: $patch"
+            git apply "$patch" || patch -p1 < "$patch"
+          done
+
+      - name: Verify dependencies
+        run: |
+          echo "=== pkg-config search paths ==="
+          pkg-config --variable pc_path pkg-config || true
+          echo "=== Checking required libraries ==="
+          for lib in x264 opus libmp3lame freetype2 gnutls; do
+            if pkg-config --exists "$lib" 2>/dev/null; then
+              echo "  OK: $lib $(pkg-config --modversion $lib)"
+            else
+              echo "  MISSING: $lib"
+            fi
+          done
+
+      - name: Configure FFmpeg
+        run: |
+          cd ffmpeg-src
+          export PKG_CONFIG_PATH="/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+          ./configure \
+            --prefix=/opt/ffmpeg \
+            --enable-gpl \
+            --enable-libx264 \
+            --enable-libopus \
+            --enable-libmp3lame \
+            --enable-libfreetype \
+            --enable-gnutls \
+            --disable-doc \
+            --disable-debug
+
+      - name: Build FFmpeg
+        run: |
+          cd ffmpeg-src
+          make -j$(nproc)
+
+      - name: Package
+        run: |
+          cd ffmpeg-src
+          mkdir -p pkg/bin
+          cp ffmpeg ffprobe pkg/bin/
+          chmod +x pkg/bin/*
+          cd pkg
+          tar -cJf ../../ffmpeg-patched-linux64-gpl.tar.xz .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-patched-linux64-gpl
+          path: ffmpeg-patched-linux64-gpl.tar.xz
+
+  build-windows:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout this repo (for patches)
+        uses: actions/checkout@v4
+
+      - name: Install cross-compilation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential nasm yasm pkg-config \
+            mingw-w64 mingw-w64-tools \
+            autoconf automake libtool
+
+      - name: Build x264 (cross-compile for Windows)
+        run: |
+          git clone --depth 1 https://code.videolan.org/videolan/x264.git
+          cd x264
+          ./configure \
+            --host=x86_64-w64-mingw32 \
+            --cross-prefix=x86_64-w64-mingw32- \
+            --prefix=/opt/mingw64 \
+            --enable-static \
+            --disable-cli
+          make -j$(nproc)
+          sudo make install
+
+      - name: Build opus (cross-compile for Windows)
+        run: |
+          curl -L -o opus-1.5.2.tar.gz https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
+          tar xzf opus-1.5.2.tar.gz
+          cd opus-1.5.2
+          # Disable _FORTIFY_SOURCE — mingw runtime doesn't provide __memcpy_chk,
+          # which causes undefined reference errors when FFmpeg links against libopus.a
+          CFLAGS="-O2 -D_FORTIFY_SOURCE=0" ./configure \
+            --host=x86_64-w64-mingw32 \
+            --prefix=/opt/mingw64 \
+            --enable-static \
+            --disable-shared \
+            --disable-doc \
+            --disable-extra-programs
+          make -j$(nproc)
+          sudo make install
+
+      - name: Clone FFmpeg source
+        run: |
+          git clone https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          cd ffmpeg-src
+          git checkout ${{ github.event.inputs.ffmpeg_commit }}
+
+      - name: Apply patches
+        run: |
+          cd ffmpeg-src
+          for patch in ../vendor/ffmpeg/patches/*.patch; do
+            echo "Applying: $patch"
+            git apply "$patch" || patch -p1 < "$patch"
+          done
+
+      - name: Configure FFmpeg (cross-compile for Windows)
+        env:
+          PKG_CONFIG_LIBDIR: /opt/mingw64/lib/pkgconfig
+          PKG_CONFIG_PATH: /opt/mingw64/lib/pkgconfig
+        run: |
+          cd ffmpeg-src
+          # Debug: verify pkg-config can find everything from this shell
+          echo "=== pkg-config sanity check ==="
+          pkg-config --list-all | grep -E "opus|x264" || echo "WARNING: some libs missing"
+          pkg-config --modversion opus && echo "opus OK" || echo "opus MISSING"
+          # Configure with explicit pkg-config path override
+          ./configure \
+            --arch=x86_64 \
+            --target-os=mingw32 \
+            --cross-prefix=x86_64-w64-mingw32- \
+            --pkg-config="pkg-config" \
+            --prefix=/opt/ffmpeg-win64 \
+            --enable-gpl \
+            --enable-libx264 \
+            --enable-libopus \
+            --extra-cflags="-I/opt/mingw64/include" \
+            --extra-ldflags="-L/opt/mingw64/lib" \
+            --disable-doc \
+            --disable-debug \
+          || { echo "=== config.log (last 50 lines) ==="; tail -50 ffbuild/config.log; exit 1; }
+
+      - name: Build FFmpeg
+        run: |
+          cd ffmpeg-src
+          make -j$(nproc)
+
+      - name: Package
+        run: |
+          cd ffmpeg-src
+          mkdir -p pkg/bin
+          cp ffmpeg.exe ffprobe.exe pkg/bin/
+          cd pkg
+          zip -r ../../ffmpeg-patched-win64-gpl.zip .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-patched-win64-gpl
+          path: ffmpeg-patched-win64-gpl.zip
+
+  release:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          name: "FFmpeg Patched Build - ${{ github.event.inputs.release_tag }}"
+          body: |
+            Patched FFmpeg build based on commit `${{ github.event.inputs.ffmpeg_commit }}`.
+
+            **Patches applied:**
+            - `0001-fix-windows-file-url-parsing.patch`: Fix file:/// URL parsing on Windows (FFmpeg Ticket #2702)
+            - `0002-win32-bypass-file-cache-no-buffering.patch`: Bypass Windows Cache Manager with FILE_FLAG_NO_BUFFERING (D-053I)
+
+            **Build variants:**
+            - `ffmpeg-patched-win64-gpl.zip` — Windows x64 (GPL)
+            - `ffmpeg-patched-linux64-gpl.tar.xz` — Linux x64 (GPL)
+          files: |
+            ffmpeg-patched-win64-gpl/ffmpeg-patched-win64-gpl.zip
+            ffmpeg-patched-linux64-gpl/ffmpeg-patched-linux64-gpl.tar.xz
